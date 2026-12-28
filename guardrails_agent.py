@@ -1,4 +1,4 @@
-"""Mini study buddy: tone, topic memory, calculator, one-pager, guardrails."""
+"""Mini study buddy: tone, topic memory, calculator, search, guardrails."""
 
 import ast
 import logging
@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from ddgs import DDGS
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
 MODEL_ID = "google/flan-t5-base"
@@ -53,6 +54,10 @@ class Memory:
 
 
 # Guardrails
+def is_blocked(text: str) -> bool:
+    return any(p.search(text) for p in BLOCKED_PATTERNS.values())
+
+
 def check_input(text: str) -> str | None:
     """Return a refusal message, or None if the input is allowed."""
     if len(text) > MAX_INPUT_CHARS:
@@ -69,17 +74,16 @@ def check_input(text: str) -> str | None:
 def clean_output(text: str, max_words: int) -> str:
     """Trim model output. Return an empty string if it is unusable."""
     text = " ".join(text.split()[:max_words]).strip(" •-\"'.,;:")
-    if any(p.search(text) for p in BLOCKED_PATTERNS.values()):
-        return ""
-    return text
+    return "" if is_blocked(text) else text
 
 
-# Calculator
+# Tool 1: calculator
 def eval_node(node: ast.AST) -> int | float:
     if isinstance(node, ast.Constant) and type(node.value) in (int, float):
         return node.value
     if isinstance(node, ast.BinOp) and type(node.op) in SAFE_OPS:
         left, right = eval_node(node.left), eval_node(node.right)
+        # Huge powers would freeze the program.
         if isinstance(node.op, ast.Pow) and (
             abs(left) > 1_000_000 or abs(right) > 100
         ):
@@ -107,6 +111,32 @@ def calculate(expression: str) -> str:
         return str(eval_node(tree.body))
     except (SyntaxError, ValueError, ArithmeticError, RecursionError):
         return "I couldn't compute that safely."
+
+
+# Tool 2: web search
+def search_topic(query: str, topic: str | None) -> str:
+    """Search the web, adding the saved topic to the query."""
+    if topic and topic.lower() not in query.lower():
+        query = f"{topic} {query}".strip()
+    if not query:
+        return "Type: search <text>, or save a topic first."
+
+    try:
+        results = DDGS().text(query, safesearch="moderate", max_results=5)
+    except Exception as error:  # The library may fail in various ways.
+        logger.warning("Search failed: %s", error)
+        return "Search failed. Try again later."
+
+    lines = []
+    for result in results:
+        title = result.get("title", "").strip()
+        url = result.get("href", "")
+        if title and url.startswith("https://") and not is_blocked(title):
+            lines.append(f"• {title}\n  {url}")
+
+    if not lines:
+        return "No results found."
+    return f"Search results for '{query}':\n" + "\n".join(lines)
 
 
 # Multi-step one-pager
@@ -141,10 +171,14 @@ def one_pager(model, tokenizer, text: str, tone: str) -> str:
             ask_llm(model, tokenizer, f"{rule}\n{question}", 40),
             MAX_BULLET_WORDS,
         )
-        if answer and answer.lower() not in (b.lower() for b in bullets):
+        # Skip empty, echoed and repeated answers.
+        if (
+            answer
+            and answer.lower().rstrip("?") not in question.lower()
+            and answer.lower() not in (b.lower() for b in bullets)
+        ):
             bullets.append(answer)
 
-    # Don't invent filler points when the model fails.
     summary = "\n".join(f"• {b}." for b in bullets) or "No usable summary."
     return (
         f"===== One-Pager =====\nTitle: {title}\n\nSummary:\n{summary}\n\n"
@@ -186,8 +220,14 @@ def respond(model, tokenizer, memory: Memory, user: str) -> str:
             return "No topic saved. Type: remember my topic is <text>"
         return one_pager(model, tokenizer, memory.topic, memory.tone)
 
+    if match := re.fullmatch(r"search(?:\s+(.+))?", user, re.I):
+        return search_topic(match.group(1) or "", memory.topic)
+
     if command.startswith(("remember", "tone ")):
-        return "Unknown command. Use: remember my topic is <text> | tone is <tone>"
+        return (
+            "Unknown command. Use: remember my topic is <text> "
+            "| tone is <tone>"
+        )
 
     if expression := extract_expression(user):
         return f"Calculator: {calculate(expression)}"
@@ -205,6 +245,7 @@ def main() -> None:
         "- tone is neutral | playful | formal\n"
         "- remember my topic is <text>\n"
         "- use my topic\n"
+        "- search <text> (uses your saved topic)\n"
         "- a calculation, e.g. 50*65\n"
         "- any topic or one line of text\n"
         "- quit\n"
